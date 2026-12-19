@@ -39,7 +39,8 @@ ENV/
 *.sqlite3-journal
 *.sqlite3-wal
 *.sqlite3-shm
-
+trade_game.db-shm
+trade_game.db-wal
 # Logs
 *.log
 logs/
