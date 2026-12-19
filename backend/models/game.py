@@ -2,7 +2,7 @@ from enum import Enum
 from tortoise import fields, models
 
 
-class SlotType(str,Enum):
+class SlotType(str, Enum):
     EMPTY = "empty"
     STALL = "stall"
     SHOP = "shop"
@@ -21,12 +21,11 @@ class OperationType(str, Enum):
     DELIVERY_FAILED = "delivery_failed"
 
 
-
 class GameState(models.Model):
     """Глобальное состояние игры (одна запись на сессию/игрока)."""
 
     id = fields.IntField(pk=True)
-    money = fields.IntField(default=2500)  # оборотные деньги магазина
+    money = fields.IntField(default=800)  # оборотные деньги магазина
     player_wallet = fields.IntField(default=0)  # личный кошелёк игрока (отдельно от кассы)
     current_day = fields.IntField(default=1)
     day_minutes = fields.IntField(default=0)  # 0..720 (08:00–20:00)
@@ -43,6 +42,8 @@ class Product(models.Model):
     id = fields.IntField(pk=True)
     name = fields.CharField(max_length=64, unique=True)
     base_price = fields.IntField()
+    image_url = fields.CharField(max_length=255, default="/items/default.webp")
+    is_active = fields.BooleanField(default=True)
 
     class Meta:
         table = "products"
@@ -63,7 +64,6 @@ class Slot(models.Model):
 
     class Meta:
         table = "slots"
-
 
 
 class SlotInventory(models.Model):

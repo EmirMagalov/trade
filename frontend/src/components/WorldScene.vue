@@ -10,15 +10,124 @@ const selectedSlotId = ref(null)
 const slotZoneRefs = new Map()
 let hoverCloseTimer = null
 
+// Состояние панели склада (по аналогии со слотами)
+const warehouseHovered = ref(false)
+const warehouseActive = ref(false)
+const dismissedWarehouseHover = ref(false)
+const warehouseZoneRef = ref(null)
+let warehouseHoverTimer = null
+
 // Поиск и фильтры по товарам
 const itemSearch = ref('')
 const itemStockFilter = ref('all') // all | in_stock | low | out
 const slotDetailsRef = ref(null)
 
+// Форма добавления нового товара
+const newProductName = ref('')
+const newProductPrice = ref(25)
+const newProductQty = ref(0)
+const newProductImage = ref('/items/default.webp')
+const newProductImageFile = ref(null)
+const newProductImagePreview = ref('')
+const fileInputRef = ref(null)
+const isAddingProduct = ref(false)
+const deletingProductName = ref('')
+
 // Поиск и фильтры по операциям
 const opSearch = ref('')
 const opTypeFilter = ref('all') // all | sale | purchase | build_upgrade | price_change | withdraw | adaptation_reset | delivery_failed
 const selectedDay = ref('all') // 'all' | number
+
+const selectedSlot = computed(() =>
+    game.slots.find((s) => s.id === selectedSlotId.value && s.type !== 'empty') || game.slots[0]
+)
+const activeSlots = computed(() =>
+    game.slots
+        .filter((s) => s.type !== 'empty')
+        .sort((a, b) => a.id - b.id)
+)
+
+const warehouseCatalog = computed(() => {
+  if (Array.isArray(game.catalog) && game.catalog.length) {
+    return game.catalog.map((p) => ({
+      name: p.name,
+      price: p.base_price,
+      image: p.image_url || '/items/default.webp'
+    }))
+  }
+
+  const map = new Map()
+  for (const slot of game.slots || []) {
+    for (const item of Object.values(slot.inventory || {})) {
+      if (!map.has(item.name)) {
+        map.set(item.name, {
+          name: item.name,
+          price: item.price,
+          image: item.imageUrl || item.image_url || '/items/default.webp'
+        })
+      }
+    }
+  }
+  return [...map.values()]
+})
+
+function handleImageFileChange(event) {
+  const file = event.target.files?.[0] || null
+  if (newProductImagePreview.value) {
+    URL.revokeObjectURL(newProductImagePreview.value)
+    newProductImagePreview.value = ''
+  }
+  newProductImageFile.value = file
+  if (file) {
+    newProductImagePreview.value = URL.createObjectURL(file)
+    newProductImage.value = `/items/${file.name}`
+  }
+}
+
+function resetImagePicker() {
+  newProductImageFile.value = null
+  if (newProductImagePreview.value) {
+    URL.revokeObjectURL(newProductImagePreview.value)
+    newProductImagePreview.value = ''
+  }
+  if (fileInputRef.value) {
+    fileInputRef.value.value = ''
+  }
+}
+
+async function handleAddProduct() {
+  if (isAddingProduct.value) return
+  isAddingProduct.value = true
+  try {
+    const ok = await game.addProductToCatalog({
+      name: newProductName.value,
+      basePrice: newProductPrice.value,
+      initialQty: newProductQty.value,
+      imageUrl: newProductImage.value,
+      imageFile: newProductImageFile.value,
+      slotId: selectedSlotId.value
+    })
+    if (ok) {
+      newProductName.value = ''
+      newProductPrice.value = 25
+      newProductQty.value = 0
+      newProductImage.value = '/items/default.webp'
+      resetImagePicker()
+    }
+  } finally {
+    isAddingProduct.value = false
+  }
+}
+
+async function handleDeleteProduct(productName) {
+  if (deletingProductName.value || game.simProgress.active) return
+  deletingProductName.value = productName
+  try {
+    await game.deleteProductFromCatalog(productName)
+  } finally {
+    deletingProductName.value = ''
+  }
+}
 
 async function openSlotDetails(slotId) {
   selectedSlotId.value = slotId
@@ -45,7 +154,8 @@ function clearHoverCloseTimer() {
   }
 }
 
-function handleZoneEnter(slotId) {
+function handleZoneEnter(slotId, event) {
+  if (event?.pointerType && event.pointerType !== 'mouse') return
   clearHoverCloseTimer()
   if (dismissedHoverSlotId.value !== slotId) {
     hoveredSlotId.value = slotId
@@ -53,6 +163,7 @@ function handleZoneEnter(slotId) {
 }
 
 function handleZoneLeave(slotId, event) {
+  if (event?.pointerType && event.pointerType !== 'mouse') return
   const zoneEl = slotZoneRefs.get(slotId)
   const nextTarget = event?.relatedTarget
 
@@ -100,19 +211,73 @@ function closeSlotMenus(slotId = null) {
   dismissedHoverSlotId.value = null
 }
 
+function clearWarehouseHoverTimer() {
+  if (warehouseHoverTimer !== null) {
+    clearTimeout(warehouseHoverTimer)
+    warehouseHoverTimer = null
+  }
+}
+
+function handleWarehouseEnter(event) {
+  if (event?.pointerType && event.pointerType !== 'mouse') return
+  clearWarehouseHoverTimer()
+  if (!dismissedWarehouseHover.value) {
+    warehouseHovered.value = true
+  }
+}
+
+function handleWarehouseLeave(event) {
+  if (event?.pointerType && event.pointerType !== 'mouse') return
+  const nextTarget = event?.relatedTarget
+  if (warehouseZoneRef.value && nextTarget instanceof Node && warehouseZoneRef.value.contains(nextTarget)) {
+    return
+  }
+
+  if (dismissedWarehouseHover.value) {
+    dismissedWarehouseHover.value = false
+  }
+
+  clearWarehouseHoverTimer()
+  warehouseHoverTimer = window.setTimeout(() => {
+    if (warehouseZoneRef.value?.matches?.(':hover') && !dismissedWarehouseHover.value) {
+      warehouseHovered.value = true
+      return
+    }
+    if (warehouseHovered.value) {
+      warehouseHovered.value = false
+    }
+  }, 120)
+}
+
+function closeWarehousePanel() {
+  clearWarehouseHoverTimer()
+  warehouseActive.value = false
+  warehouseHovered.value = false
+  dismissedWarehouseHover.value = true
+}
+
+function toggleWarehouseMenu() {
+  if (warehouseActive.value) {
+    closeWarehousePanel()
+    return
+  }
+  dismissedWarehouseHover.value = false
+  warehouseActive.value = true
+}
+
+function isWarehouseMenuOpen() {
+  return warehouseActive.value || warehouseHovered.value
+}
+
 onBeforeUnmount(() => {
   clearHoverCloseTimer()
+  clearWarehouseHoverTimer()
   slotZoneRefs.clear()
+  if (newProductImagePreview.value) {
+    URL.revokeObjectURL(newProductImagePreview.value)
+  }
 })
 
-const selectedSlot = computed(() =>
-    game.slots.find((s) => s.id === selectedSlotId.value && s.type !== 'empty') || game.slots[0]
-)
-const activeSlots = computed(() =>
-    game.slots
-        .filter((s) => s.type !== 'empty')
-        .sort((a, b) => a.id - b.id)
-)
 watch(
     activeSlots,
     (list) => {
@@ -154,7 +319,6 @@ const OP_TYPE_LABELS = {
   adaptation_reset: 'Сброс адапт.',
   delivery_failed: 'Ошибка'
 }
-
 
 const availableDays = computed(() => {
   const days = new Set()
@@ -324,7 +488,7 @@ const demandReport = computed(() =>
               <!-- Единая зона наведения: слот + мостик + выдвижная панель -->
               <div
                   :ref="(el) => setSlotZoneRef(slot.id, el)"
-                  @pointerenter="handleZoneEnter(slot.id)"
+                  @pointerenter="handleZoneEnter(slot.id, $event)"
                   @pointerleave="handleZoneLeave(slot.id, $event)"
                   class="group relative shrink-0 flex items-center select-none"
               >
@@ -395,7 +559,7 @@ const demandReport = computed(() =>
                               class="w-1.5 h-1.5 rounded-full"
                               :class="slot.selling ? 'bg-sky-400 animate-pulse' : 'bg-slate-600'"
                           />
-                          {{ slot.selling ? 'Активна' : 'Пауза' }}
+                          {{ slot.selling ? 'Активна' : 'Неактивна' }}
                         </span>
 
                         <button
@@ -418,20 +582,25 @@ const demandReport = computed(() =>
                         class="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500 text-slate-950 hover:bg-amber-400 active:scale-[0.98] transition disabled:opacity-40 shadow cursor-pointer flex items-center justify-between"
                     >
                       <span>Открыть ларёк</span>
-                      <span>{{ game.stallCost }}</span>
+                      <span class="flex items-center gap-1">
+                        <span>{{ game.stallCost }}</span>
+                        <img class="w-5" src="/icons/dollar-bill-part-2-svgrepo-com.svg" alt="">
+                      </span>
                     </button>
 
                     <template v-else>
                       <button
                           type="button"
-                          :disabled="game.simProgress.active"
+                          :disabled="game.simProgress.active || (!slot.selling && (slot.cashiers ?? 0) <= 0)"
                           @click="game.toggleSelling(slot.id)"
                           class="w-full px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-[0.98] disabled:opacity-40 shadow cursor-pointer flex items-center justify-between"
                           :class="slot.selling
                             ? 'bg-rose-500/90 text-white hover:bg-rose-400'
                             : 'bg-sky-500 text-slate-950 hover:bg-sky-400'"
                       >
-                        <span>{{ slot.selling ? 'Остановить продажу' : 'Начать продажу' }}</span>
+                        <span>
+                          {{ slot.selling ? 'Остановить продажу' : (slot.cashiers ?? 0) <= 0 ? 'Нужен кассир' : 'Начать продажу' }}
+                        </span>
                       </button>
 
                       <button
@@ -443,17 +612,16 @@ const demandReport = computed(() =>
                           @click="game.hireCashier(slot.id)"
                           class="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-indigo-500 text-white hover:bg-indigo-400 active:scale-[0.98] transition disabled:opacity-40 shadow cursor-pointer flex items-center justify-between gap-2"
                       >
-                      <span>
-                        Кассир {{ slot.cashiers ?? 0 }}/{{ game.getMaxCashiersForType(slot.type) }}
-                      </span>
-                        <template class="inline-flex gap-1 items-center justify-center">
-                        <span class="text-[11px] text-indigo-100 leading-none">
-                          {{ game.cashierDailySalary }}
+                        <span>
+                          Кассир {{ slot.cashiers ?? 0 }}/{{ game.getMaxCashiersForType(slot.type) }}
                         </span>
-                           <img class="w-4 h-4 shrink-0" src="/icons/dollar-bill-part-2-svgrepo-com.svg" alt="">
+                        <span class="inline-flex gap-1 items-center justify-center">
+                          <span class="text-[11px] text-indigo-100 leading-none">
+                            {{ game.cashierDailySalary }}
+                          </span>
+                          <img class="w-4 h-4 shrink-0" src="/icons/dollar-bill-part-2-svgrepo-com.svg" alt="">
                           <span class="text-[11px] text-indigo-100 leading-none">/д</span>
-                        </template>
-
+                        </span>
                       </button>
 
                       <button
@@ -549,14 +717,88 @@ const demandReport = computed(() =>
             </div>
           </div>
 
-          <!-- Склад на другом конце экрана (справа) -->
+          <!-- Склад на другом конце экрана (справа): работает так же, как панели слотов -->
           <div
-              class="w-44 sm:w-64 lg:w-80 shrink-0 rotate-90 -mr-7 flex flex-col items-center justify-center select-none">
-            <img
-                src="/objects/warehouse.webp"
-                alt=""
-                class="max-w-full object-contain"
-            />
+              ref="warehouseZoneRef"
+              @pointerenter="handleWarehouseEnter"
+              @pointerleave="handleWarehouseLeave"
+              class="group relative w-44 sm:w-64 lg:w-80 shrink-0 flex items-center justify-center select-none"
+          >
+            <div
+                @click="toggleWarehouseMenu"
+                class="w-full flex items-center justify-center cursor-pointer"
+            >
+              <img
+                  src="/objects/warehouse.webp"
+                  alt=""
+                  class="max-w-full object-contain rotate-90 transition-transform duration-200 group-hover:scale-[1.03] group-hover:brightness-105 will-change-transform"
+              />
+            </div>
+
+            <Transition name="warehouse-drawer">
+              <div
+                  v-if="isWarehouseMenuOpen()"
+                  @click.stop
+                  class="warehouse-drawer-panel absolute top-6 right-full mr-3 z-30 w-60 p-3 rounded-2xl bg-slate-950/92 backdrop-blur-xl border border-white/15 shadow-2xl shadow-black/60 flex flex-col gap-2 pointer-events-auto will-change-[transform,opacity]"
+              >
+                <div class="flex items-center justify-between pb-1.5 border-b border-white/10 text-xs">
+                  <span class="font-semibold text-slate-100">Склад</span>
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-[11px] text-amber-300">
+                      Партия +{{ game.batchQty }}
+                    </span>
+                    <button
+                        v-if="warehouseActive"
+                        type="button"
+                        @click.stop="closeWarehousePanel"
+                        aria-label="Закрыть панель"
+                        class="w-5 h-5 rounded-md flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer leading-none"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+                <div class="text-[11px] text-slate-400">
+                  Доступно для закупки на точки:
+                </div>
+
+                <div class="max-h-56 overflow-y-auto no-scrollbar flex flex-col gap-1">
+                  <div
+                      v-for="item in warehouseCatalog"
+                      :key="item.name"
+                      class="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-xs"
+                  >
+                    <div class="flex items-center gap-2 min-w-0">
+                      <img
+                          :src="(item.image || '/items/default.webp').toLowerCase()"
+                          :alt="item.name"
+                          class="w-6 h-6 object-contain shrink-0 rounded bg-white/5"
+                      />
+                      <span class="text-slate-200 font-medium truncate">{{ item.name }}</span>
+                    </div>
+                    <span class="text-emerald-300 font-semibold shrink-0">+{{ game.batchQty }} шт.</span>
+                  </div>
+                </div>
+
+                <div v-if="activeSlots.length" class="mt-1 flex flex-col gap-1">
+                  <button
+                      v-for="slot in activeSlots"
+                      :key="slot.id"
+                      type="button"
+                      :disabled="game.simProgress.active || game.money < game.batchCost"
+                      @click="game.buyStock(slot.id)"
+                      class="w-full px-3 py-1.5 rounded-xl text-xs font-semibold bg-amber-500 text-slate-950 hover:bg-amber-400 active:scale-[0.98] transition disabled:opacity-40 cursor-pointer flex items-center justify-between"
+                  >
+                    <span>Закупить на точку №{{ slot.id }}</span>
+                    <span class="flex items-center gap-1">
+                      <span>{{ game.batchCost }}</span>
+                      <img class="w-5" src="/icons/dollar-bill-part-2-svgrepo-com.svg" alt="">
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </Transition>
           </div>
         </div>
       </div>
@@ -572,7 +814,6 @@ const demandReport = computed(() =>
         <div class="flex flex-wrap items-center gap-2.5">
           <h3 class="text-sm font-semibold">
             {{ selectedSlot.type === 'shop' ? 'Магазин' : 'Ларёк' }} №{{ selectedSlot.id }}
-           
             · День {{ game.currentDay }}, {{ game.currentTimeLabel }} (08:00–20:00)
           </h3>
 
@@ -594,18 +835,6 @@ const demandReport = computed(() =>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <button
-              type="button"
-              :disabled="
-      game.simProgress.active ||
-      (selectedSlot.cashiers ?? 0) >= game.getMaxCashiersForType(selectedSlot.type)
-    "
-              @click="game.hireCashier(selectedSlot.id)"
-              class="px-2.5 py-1 rounded bg-indigo-500/20 border border-indigo-400/50 text-indigo-200 text-xs hover:bg-indigo-500/30 disabled:opacity-40 cursor-pointer"
-          >
-            Нанять кассира (зп {{ game.cashierDailySalary }}/день)
-          </button>
-
           <label class="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
             <input
                 :checked="game.simAutoRestock"
@@ -618,7 +847,7 @@ const demandReport = computed(() =>
 
           <button
               type="button"
-              :disabled="game.simProgress.active"
+              :disabled="game.simProgress.active || (selectedSlot.cashiers ?? 0) <= 0"
               @click="game.simulateDays(selectedSlot.id, 1)"
               class="px-2.5 py-1 rounded bg-amber-500/20 border border-amber-500/50 text-amber-200 text-xs hover:bg-amber-500/30 disabled:opacity-40 cursor-pointer"
           >
@@ -626,7 +855,7 @@ const demandReport = computed(() =>
           </button>
           <button
               type="button"
-              :disabled="game.simProgress.active"
+              :disabled="game.simProgress.active || (selectedSlot.cashiers ?? 0) <= 0"
               @click="game.simulateDays(selectedSlot.id, 3)"
               class="px-2.5 py-1 rounded bg-amber-500/20 border border-amber-500/50 text-amber-200 text-xs hover:bg-amber-500/30 disabled:opacity-40 cursor-pointer"
           >
@@ -634,7 +863,7 @@ const demandReport = computed(() =>
           </button>
           <button
               type="button"
-              :disabled="game.simProgress.active"
+              :disabled="game.simProgress.active || (selectedSlot.cashiers ?? 0) <= 0"
               @click="game.simulateDays(selectedSlot.id, 7)"
               class="px-2.5 py-1 rounded bg-amber-500/20 border border-amber-500/50 text-amber-200 text-xs hover:bg-amber-500/30 disabled:opacity-40 cursor-pointer"
           >
@@ -713,7 +942,7 @@ const demandReport = computed(() =>
 
       <!-- Сверка итогов: расхождения показываем только при выборе конкретного дня -->
       <div
-          v-if="reconciliation && reconciliation.isDayScoped"
+          v-if="reconciliation"
           class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4"
       >
         <div class="rounded-xl border border-slate-700/80 bg-slate-950/60 p-3 text-xs">
@@ -764,6 +993,72 @@ const demandReport = computed(() =>
             </span>
           </div>
 
+          <form
+              @submit.prevent="handleAddProduct"
+              class="grid grid-cols-1 sm:grid-cols-5 gap-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 items-end"
+          >
+            <label class="sm:col-span-2 flex flex-col gap-1 text-[11px] text-slate-400">
+              <span>Название товара</span>
+              <input
+                  v-model="newProductName"
+                  type="text"
+                  required
+                  placeholder="Новый товар..."
+                  class="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+              />
+            </label>
+
+            <label class="flex flex-col gap-1 text-[11px] text-slate-400">
+              <span>Цена</span>
+              <input
+                  v-model.number="newProductPrice"
+                  type="number"
+                  min="1"
+                  required
+                  placeholder="Цена"
+                  class="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+              />
+            </label>
+
+            <label class="flex flex-col gap-1 text-[11px] text-slate-400">
+              <span>Старт шт.</span>
+              <input
+                  v-model.number="newProductQty"
+                  type="number"
+                  min="0"
+                  placeholder="Старт шт."
+                  class="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+              />
+            </label>
+
+            <button
+                type="submit"
+                :disabled="game.simProgress.active || isAddingProduct"
+                class="px-3 py-1.5 rounded-lg bg-emerald-500 text-slate-950 text-xs font-semibold hover:bg-emerald-400 disabled:opacity-40 cursor-pointer"
+            >
+              + Добавить
+            </button>
+
+            <label class="sm:col-span-5 flex flex-col gap-1 text-[11px] text-slate-400">
+              <span>Фото товара (сохранится в /items)</span>
+              <div class="flex items-center gap-2">
+                <input
+                    ref="fileInputRef"
+                    type="file"
+                    accept=".webp,.png,.jpg,.jpeg,image/webp,image/png,image/jpeg"
+                    @change="handleImageFileChange"
+                    class="flex-1 px-2 py-1 rounded-lg bg-slate-950/70 border border-slate-800 text-[11px] text-slate-300 file:mr-2 file:px-2 file:py-0.5 file:rounded file:border-0 file:bg-slate-800 file:text-slate-100 cursor-pointer"
+                />
+                <img
+                    v-if="newProductImagePreview"
+                    :src="newProductImagePreview"
+                    alt=""
+                    class="w-8 h-8 object-contain rounded bg-slate-950 border border-slate-700 shrink-0"
+                />
+              </div>
+            </label>
+          </form>
+
           <div class="flex flex-wrap gap-2">
             <input
                 v-model="itemSearch"
@@ -789,7 +1084,8 @@ const demandReport = computed(() =>
                 <th class="py-1.5 pr-2">Товар</th>
                 <th class="py-1.5 px-2">Кол-во</th>
                 <th class="py-1.5 px-2">Цена</th>
-                <th class="py-1.5 pl-2 text-right">Сумма</th>
+                <th class="py-1.5 px-2 text-right">Сумма</th>
+                <th class="py-1.5 pl-2 text-right w-8"></th>
               </tr>
               </thead>
               <tbody>
@@ -798,7 +1094,16 @@ const demandReport = computed(() =>
                   :key="item.name"
                   class="border-b border-slate-800/80"
               >
-                <td class="py-1.5 pr-2">{{ item.name }}</td>
+                <td class="py-1.5 pr-2">
+                  <div class="flex items-center gap-2">
+                    <img
+                        :src="(item.imageUrl || item.image_url || '/items/default.webp').toLowerCase()"
+                        :alt="item.name"
+                        class="w-6 h-6 object-contain shrink-0 rounded bg-white/5"
+                    />
+                    <span>{{ item.name }}</span>
+                  </div>
+                </td>
                 <td
                     class="py-1.5 px-2 font-semibold"
                     :class="item.qty === 0 ? 'text-rose-400' : item.qty <= 3 ? 'text-amber-300' : 'text-emerald-300'"
@@ -827,12 +1132,24 @@ const demandReport = computed(() =>
                     </button>
                   </div>
                 </td>
-                <td class="py-1.5 pr-3 text-right text-slate-300">
+                <td class="py-1.5 px-2 text-right text-slate-300">
                   {{ item.qty * item.price }}
+                </td>
+                <td class="py-1.5 pl-2 text-right">
+                  <button
+                      type="button"
+                      :disabled="game.simProgress.active || deletingProductName === item.name"
+                      @click="handleDeleteProduct(item.name)"
+                      title="Удалить товар"
+                      aria-label="Удалить товар"
+                      class="w-6 h-6 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/30 disabled:opacity-40 cursor-pointer leading-none"
+                  >
+                    ✕
+                  </button>
                 </td>
               </tr>
               <tr v-if="!filteredInventory.length">
-                <td colspan="4" class="py-4 text-center text-slate-500">
+                <td colspan="5" class="py-4 text-center text-slate-500">
                   Товары не найдены
                 </td>
               </tr>
@@ -941,6 +1258,16 @@ const demandReport = computed(() =>
   width: 14px;
 }
 
+.warehouse-drawer-panel::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -14px;
+  left: auto;
+  width: 14px;
+}
+
 .slot-drawer-enter-active,
 .slot-drawer-leave-active {
   transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1),
@@ -953,6 +1280,18 @@ const demandReport = computed(() =>
   transform: translateX(-14px) scale(0.97);
 }
 
+.warehouse-drawer-enter-active,
+.warehouse-drawer-leave-active {
+  transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1),
+  transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.warehouse-drawer-enter-from,
+.warehouse-drawer-leave-to {
+  opacity: 0;
+  transform: translateX(14px) scale(0.97);
+}
+
 .no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -962,3 +1301,4 @@ const demandReport = computed(() =>
   display: none;
 }
 </style>
+

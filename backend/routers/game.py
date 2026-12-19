@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Literal
+from datetime import datetime, timezone
+from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
+from schemas.game import ProductCreateRequest, GameSyncRequest, WithdrawRequest
 from tortoise.transactions import in_transaction
-
+from helpers.game import FRONTEND_ITEMS_DIR, safe_stem, build_delta_qty, find_first_active_slot, get_or_create_state, \
+    get_products_map, resolve_safe_item_path
+from constants.game import MAX_IMAGE_BYTES, ALLOWED_EXTENSIONS, INITIAL_BATCH_QTY, DEFAULT_IMAGE_URL
 from models.game import (
     DemandAdaptation,
     GameState,
@@ -20,89 +23,32 @@ from models.game import (
 
 router = APIRouter(prefix="/api", tags=["api"])
 
-DEFAULT_PRODUCTS = [
-    ("Вода", 20),
-    ("Кофе", 35),
-    ("Снек", 25),
-    ("Шоколад", 30),
-    ("Хлеб", 10),
-    ("Чай", 20),
-    ("Консервы", 25),
-    ("Сыр", 35),
-    ("Рис", 30),
-    ("Яйца", 20),
-]
 
+@router.post("/products/image")
+async def upload_product_image(file: UploadFile = File(...)):
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Разрешены только .webp, .png, .jpg, .jpeg")
 
-async def get_products_map() -> dict[str, Product]:
-    rows = await Product.all()
-    if not rows:
-        await Product.bulk_create([
-            Product(name=name, base_price=price) for name, price in DEFAULT_PRODUCTS
-        ])
-        rows = await Product.all()
-    return {p.name: p for p in rows}
-class InventorySyncItem(BaseModel):
-    name: str
-    qty: int = Field(ge=0)
-    price: int = Field(ge=1)
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Файл пустой")
+    if len(content) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail="Файл слишком большой (максимум 2 МБ)")
 
+    FRONTEND_ITEMS_DIR.mkdir(parents=True, exist_ok=True)
+    target_name = f"{safe_stem(file.filename)}{ext}"
+    target_path = (FRONTEND_ITEMS_DIR / target_name).resolve()
+    if target_path.parent != FRONTEND_ITEMS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Некорректное имя файла")
 
-class OperationSyncItem(BaseModel):
-    id: str | None = None
-    timestamp: datetime | None = None
-    gameDay: int = Field(ge=1)
-    gameTime: str = Field(min_length=4, max_length=5)
-    type: OperationType
-    itemName: str | None = None
-    qty: int | None = None
-    deltaQty: int | None = None
-    unitPrice: int | None = None
-    oldPrice: int | None = None
-    newPrice: int | None = None
-    deltaMoney: int = 0
-    summary: str = Field(max_length=255)
-
-
-class DemandAdaptationSync(BaseModel):
-    salesByItem: dict[str, int] = Field(default_factory=dict)
-    resetAtDay: int = Field(default=1, ge=1)
-    resetAtTime: str = Field(default="08:00", max_length=5)
-
-
-class SlotSyncItem(BaseModel):
-    id: int = Field(ge=1, le=3)
-    type: SlotType = SlotType.EMPTY
-    cashiers: int = Field(ge=0, default=0)
-    stock: int = Field(ge=0, default=0)
-    revenue: int = Field(ge=0, default=0)
-    selling: bool = False
-    inventory: dict[str, InventorySyncItem] = Field(default_factory=dict)
-    demandAdaptation: DemandAdaptationSync | None = None
-    newOperations: list[OperationSyncItem] = Field(default_factory=list)
-
-class GameSyncRequest(BaseModel):
-    money: int = Field(ge=0)
-    playerWallet: int = Field(ge=0)
-    currentDay: int = Field(ge=1)
-    dayMinutes: int = Field(ge=0, le=720)
-    simAutoRestock: bool = True
-    slots: list[SlotSyncItem] = Field(default_factory=list)
-
-
-class WithdrawRequest(BaseModel):
-    amount: int = Field(gt=0)
-    slot_id: int | None = Field(default=None, ge=1, le=3)
-    game_day: int = Field(default=1, ge=1)
-    game_time: str = Field(default="08:00", max_length=5)
+    target_path.write_bytes(content)
+    return JSONResponse({"image_url": f"/items/{target_name}"})
 
 
 @router.get("/state")
 async def get_game_state(state_id: int = 1):
-    state = await GameState.get_or_none(id=state_id)
-    if not state:
-        state = await GameState.create(id=state_id)
-
+    state = await get_or_create_state(state_id)
     products = {p.name: p for p in await Product.all()}
     slots = await Slot.filter(game_state_id=state.id).order_by("id")
 
@@ -169,10 +115,9 @@ async def get_game_state(state_id: int = 1):
 @router.put("/sync")
 async def sync_game_state(payload: GameSyncRequest, state_id: int = 1):
     async with in_transaction():
-        state = await GameState.get_or_none(id=state_id)
-        if not state:
-            state = await GameState.create(id=state_id)
+        state = await get_or_create_state(state_id)
         products = await get_products_map()
+
         state.money = payload.money
         state.player_wallet = payload.playerWallet
         state.current_day = payload.currentDay
@@ -180,7 +125,6 @@ async def sync_game_state(payload: GameSyncRequest, state_id: int = 1):
         state.sim_auto_restock = payload.simAutoRestock
         await state.save()
 
-        products = {p.name: p for p in await Product.all()}
         saved_ops_count = 0
 
         for slot_data in payload.slots:
@@ -193,14 +137,11 @@ async def sync_game_state(payload: GameSyncRequest, state_id: int = 1):
             slot.stock = slot_data.stock
             slot.revenue = slot_data.revenue
             slot.selling = slot_data.selling
-
             if slot_data.demandAdaptation:
                 slot.adaptation_reset_day = slot_data.demandAdaptation.resetAtDay
                 slot.adaptation_reset_time = slot_data.demandAdaptation.resetAtTime
-
             await slot.save()
 
-            # Остатки и цены
             for prod_name, inv_item in slot_data.inventory.items():
                 product = products.get(prod_name)
                 if not product:
@@ -214,7 +155,6 @@ async def sync_game_state(payload: GameSyncRequest, state_id: int = 1):
                 inv_row.price = inv_item.price
                 await inv_row.save()
 
-            # Независимая адаптация спроса
             if slot_data.demandAdaptation:
                 for prod_name, sales_count in slot_data.demandAdaptation.salesByItem.items():
                     product = products.get(prod_name)
@@ -228,40 +168,30 @@ async def sync_game_state(payload: GameSyncRequest, state_id: int = 1):
                     adapt_row.sales_count = max(0, sales_count)
                     await adapt_row.save()
 
-            # Новые операции батчем (в обратном порядке, чтобы сохранить хронологию)
             if slot_data.newOperations:
-                ops_to_create = []
-                for op in reversed(slot_data.newOperations):
-                    product = products.get(op.itemName) if op.itemName else None
-                    delta_qty = op.deltaQty
-                    if delta_qty is None and op.qty is not None:
-                        if op.type == OperationType.PURCHASE:
-                            delta_qty = op.qty
-                        elif op.type == OperationType.SALE:
-                            delta_qty = -op.qty
-
-                    ops_to_create.append(
-                        SlotOperation(
-                            slot_id=slot.id,
-                            product_id=product.id if product else None,
-                            game_day=op.gameDay,
-                            game_time=op.gameTime,
-                            op_type=op.type,
-                            qty=op.qty,
-                            delta_qty=delta_qty,
-                            unit_price=op.unitPrice,
-                            old_price=op.oldPrice,
-                            new_price=op.newPrice,
-                            delta_money=op.deltaMoney,
-                            summary=op.summary,
-                        )
+                ops_to_create = [
+                    SlotOperation(
+                        slot_id=slot.id,
+                        product_id=products[op.itemName].id if op.itemName and op.itemName in products else None,
+                        game_day=op.gameDay,
+                        game_time=op.gameTime,
+                        op_type=op.type,
+                        qty=op.qty,
+                        delta_qty=build_delta_qty(op),
+                        unit_price=op.unitPrice,
+                        old_price=op.oldPrice,
+                        new_price=op.newPrice,
+                        delta_money=op.deltaMoney,
+                        summary=op.summary,
                     )
+                    for op in reversed(slot_data.newOperations)
+                ]
                 await SlotOperation.bulk_create(ops_to_create)
                 saved_ops_count += len(ops_to_create)
 
         return {
             "status": "ok",
-            "syncedAt": datetime.utcnow().isoformat(),
+            "syncedAt": datetime.now(timezone.utc).isoformat(),
             "savedOperations": saved_ops_count,
         }
 
@@ -272,7 +202,6 @@ async def withdraw_to_player(payload: WithdrawRequest, state_id: int = 1):
         state = await GameState.get_or_none(id=state_id)
         if not state:
             raise HTTPException(status_code=404, detail="GameState not found")
-
         if payload.amount > state.money:
             raise HTTPException(status_code=400, detail="Недостаточно денег в кассе магазина")
 
@@ -280,16 +209,7 @@ async def withdraw_to_player(payload: WithdrawRequest, state_id: int = 1):
         state.player_wallet += payload.amount
         await state.save()
 
-        target_slot = None
-        if payload.slot_id is not None:
-            target_slot = await Slot.filter(id=payload.slot_id, game_state_id=state.id).exclude(
-                slot_type=SlotType.EMPTY
-            ).first()
-        if not target_slot:
-            target_slot = await Slot.filter(game_state_id=state.id).exclude(
-                slot_type=SlotType.EMPTY
-            ).order_by("id").first()
-
+        target_slot = await find_first_active_slot(state.id, preferred_slot_id=payload.slot_id)
         if target_slot:
             await SlotOperation.create(
                 slot_id=target_slot.id,
@@ -305,66 +225,36 @@ async def withdraw_to_player(payload: WithdrawRequest, state_id: int = 1):
             "playerWallet": state.player_wallet,
         }
 
+
 @router.post("/reset")
 async def reset_game_state(state_id: int = 1):
     async with in_transaction():
-        state = await GameState.get_or_none(id=state_id)
-        if not state:
-            state = await GameState.create(id=state_id)
-
-        products = await get_products_map()
-        slot_ids = list(
-            await Slot.filter(game_state_id=state.id).values_list("id", flat=True)
-        )
+        state = await get_or_create_state(state_id)
+        slot_ids = list(await Slot.filter(game_state_id=state.id).values_list("id", flat=True))
         if slot_ids:
             await SlotOperation.filter(slot_id__in=slot_ids).delete()
             await SlotInventory.filter(slot_id__in=slot_ids).delete()
             await DemandAdaptation.filter(slot_id__in=slot_ids).delete()
 
-        state.money = 2500
+        state.money = 800
         state.player_wallet = 0
         state.current_day = 1
         state.day_minutes = 0
         state.sim_auto_restock = True
         await state.save()
 
-        slot1 = await Slot.get_or_none(id=1, game_state_id=state.id)
-        if not slot1:
-            slot1 = await Slot.create(id=1, game_state_id=state.id)
-        slot1.slot_type = SlotType.STALL
-        slot1.cashiers = 1
-        slot1.stock = 5 * len(products)
-        slot1.revenue = 0
-        slot1.selling = False
-        slot1.adaptation_reset_day = 1
-        slot1.adaptation_reset_time = "08:00"
-        await slot1.save()
-
-        for slot_id in (2, 3):
-            slot = await Slot.get_or_none(id=slot_id, game_state_id=state.id)
-            if slot:
-                slot.slot_type = SlotType.EMPTY
-                slot.cashiers = 0
-                slot.stock = 0
-                slot.revenue = 0
-                slot.selling = False
-                slot.adaptation_reset_day = 1
-                slot.adaptation_reset_time = "08:00"
-                await slot.save()
-
-        for product in products.values():
-            await SlotInventory.create(slot_id=slot1.id, product_id=product.id, qty=5, price=product.base_price)
-            await DemandAdaptation.create(slot_id=slot1.id, product_id=product.id, sales_count=0)
-
-        await SlotOperation.create(
-            slot_id=slot1.id,
-            game_day=1,
-            game_time="08:00",
-            op_type=OperationType.BUILD,
-            delta_qty=5 * len(products),
-            delta_money=0,
-            summary="Стартовый ларёк (начальный товар +5 каждого)",
-        )
+        for slot_id in (1, 2, 3):
+            slot = await Slot.get_or_none(id=slot_id, game_state_id=state.id) or await Slot.create(
+                id=slot_id, game_state_id=state.id
+            )
+            slot.slot_type = SlotType.EMPTY
+            slot.cashiers = 0
+            slot.stock = 0
+            slot.revenue = 0
+            slot.selling = False
+            slot.adaptation_reset_day = 1
+            slot.adaptation_reset_time = "08:00"
+            await slot.save()
 
         return {"status": "ok"}
 
@@ -372,10 +262,10 @@ async def reset_game_state(state_id: int = 1):
 
 @router.post("/slots/{slot_id}/adaptation/reset")
 async def reset_slot_adaptation(
-    slot_id: int,
-    game_day: int = 1,
-    game_time: str = "08:00",
-    state_id: int = 1,
+        slot_id: int,
+        game_day: int = 1,
+        game_time: str = "08:00",
+        state_id: int = 1,
 ):
     async with in_transaction():
         slot = await Slot.get_or_none(id=slot_id, game_state_id=state_id)
@@ -397,3 +287,118 @@ async def reset_slot_adaptation(
         )
 
         return {"status": "ok", "slotId": slot.id}
+
+
+@router.get("/products")
+async def list_products():
+    products = await get_products_map(active_only=True)
+    return [
+        {
+            "id": p.id,
+            "name": p.name,
+            "base_price": p.base_price,
+            "image_url": p.image_url or DEFAULT_IMAGE_URL,
+        }
+        for p in products.values()
+    ]
+
+
+@router.delete("/products/{product_id}")
+async def delete_product(
+        product_id: int,
+        state_id: int = 1,
+        game_day: int = 1,
+        game_time: str = "08:00",
+):
+    async with in_transaction():
+        product = await Product.get_or_none(id=product_id)
+        if not product:
+            raise HTTPException(status_code=404, detail="Товар не найден")
+
+        slot_ids = list(await Slot.filter(game_state_id=state_id).values_list("id", flat=True))
+        if slot_ids:
+            await SlotInventory.filter(slot_id__in=slot_ids, product_id=product.id).delete()
+            await DemandAdaptation.filter(slot_id__in=slot_ids, product_id=product.id).delete()
+
+        product.is_active = False
+        await product.save(update_fields=["is_active"])
+
+        candidate = resolve_safe_item_path(product.image_url)
+        if candidate and candidate.exists():
+            candidate.unlink(missing_ok=True)
+
+        first_active_slot = await find_first_active_slot(state_id)
+        if first_active_slot:
+            await SlotOperation.create(
+                slot_id=first_active_slot.id,
+                product_id=product.id,
+                game_day=game_day,
+                game_time=game_time,
+                op_type=OperationType.PRICE_CHANGE,
+                delta_money=0,
+                summary=f"Удалён товар «{product.name}» из каталога",
+            )
+
+    return {"status": "ok", "id": product_id}
+
+
+@router.post("/products", status_code=201)
+async def create_product(payload: ProductCreateRequest, state_id: int = 1):
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Название товара не может быть пустым")
+
+    clean_image = (payload.image_url or DEFAULT_IMAGE_URL).strip() or DEFAULT_IMAGE_URL
+
+    async with in_transaction():
+        existing = await Product.get_or_none(name=clean_name)
+        if existing:
+            if existing.is_active:
+                raise HTTPException(status_code=409, detail="Товар с таким названием уже существует")
+            existing.is_active = True
+            existing.base_price = payload.base_price
+            existing.image_url = clean_image
+            await existing.save()
+            product = existing
+        else:
+            product = await Product.create(
+                name=clean_name,
+                base_price=payload.base_price,
+                image_url=clean_image,
+                is_active=True,
+            )
+
+        slots = await Slot.filter(game_state_id=state_id).order_by("id")
+        for slot in slots:
+            qty = payload.initial_qty if slot.slot_type != SlotType.EMPTY else 0
+            await SlotInventory.get_or_create(
+                slot_id=slot.id,
+                product_id=product.id,
+                defaults={"qty": qty, "price": payload.base_price},
+            )
+            await DemandAdaptation.get_or_create(
+                slot_id=slot.id,
+                product_id=product.id,
+                defaults={"sales_count": 0},
+            )
+
+        first_active_slot = next((s for s in slots if s.slot_type != SlotType.EMPTY), None)
+        if first_active_slot:
+            await SlotOperation.create(
+                slot_id=first_active_slot.id,
+                product_id=product.id,
+                game_day=1,
+                game_time="08:00",
+                op_type=OperationType.PRICE_CHANGE,
+                delta_qty=payload.initial_qty if payload.initial_qty > 0 else None,
+                new_price=payload.base_price,
+                delta_money=0,
+                summary=f"Добавлен новый товар «{product.name}» (цена {payload.base_price}, старт +{payload.initial_qty})",
+            )
+
+    return {
+        "id": product.id,
+        "name": product.name,
+        "base_price": product.base_price,
+        "image_url": product.image_url,
+    }

@@ -1,3 +1,5 @@
+import os
+
 from fastapi import FastAPI
 from starlette.middleware.cors import CORSMiddleware
 from tortoise.contrib.fastapi import register_tortoise
@@ -15,10 +17,10 @@ app.add_middleware(
 )
 
 app.include_router(router)
-
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite://./trade_game.db")
 register_tortoise(
     app,
-    db_url="sqlite://./trade_game.db",  # при необходимости замени на postgres://...
+    db_url=DATABASE_URL,  # при необходимости замени на postgres://...
     modules={"models": ["models.game"]},
     generate_schemas=True,
     add_exception_handlers=True,
