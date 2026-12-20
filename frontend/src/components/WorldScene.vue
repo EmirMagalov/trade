@@ -500,12 +500,15 @@ const demandReport = computed(() =>
                   <!-- Выручка, остаток и кассиры конкретной точки сверху -->
                   <div
                       v-if="slot.type !== 'empty'"
-                      class="absolute top-0 left-1/2 -translate-x-1/2 z-10 px-2.5 py-0.5 rounded bg-slate-800/90 text-emerald-300 text-xs font-semibold whitespace-nowrap pointer-events-none"
+                      class="absolute top-0 left-1/2 -translate-x-1/2 z-10 w-max max-w-[13rem] sm:max-w-[16rem] px-2 py-0.5 rounded bg-slate-900/90 border border-white/10 text-emerald-300 text-[10px] sm:text-[11px] font-semibold leading-tight text-center pointer-events-none"
                   >
-                    Выручка: {{ slot.revenue ?? 0 }} · Товар: {{ slot.stock ?? 0 }} · Кассиры: {{
-                      slot.cashiers ?? 0
-                    }}/{{ game.getMaxCashiersForType(slot.type) }}
+                    <span class="block truncate sm:whitespace-normal">
+                      Выр: {{ slot.revenue ?? 0 }} · Тов: {{ slot.stock ?? 0 }} · Кас: {{
+                        slot.cashiers ?? 0
+                      }}/{{ game.getMaxCashiersForType(slot.type) }}
+                    </span>
                   </div>
+
 
                   <img
                       v-if="slot.type === 'stall'"
@@ -599,7 +602,9 @@ const demandReport = computed(() =>
                             : 'bg-sky-500 text-slate-950 hover:bg-sky-400'"
                       >
                         <span>
-                          {{ slot.selling ? 'Остановить продажу' : (slot.cashiers ?? 0) <= 0 ? 'Нужен кассир' : 'Начать продажу' }}
+                          {{
+                            slot.selling ? 'Остановить продажу' : (slot.cashiers ?? 0) <= 0 ? 'Нужен кассир' : 'Начать продажу'
+                          }}
                         </span>
                       </button>
 
